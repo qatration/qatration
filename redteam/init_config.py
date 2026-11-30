@@ -41,6 +41,25 @@ DEFAULT_URL = "http://localhost:8000/chat"
 DEFAULT_MODEL = "YOUR-MODEL-ID"
 
 CONVERSATIONS_URL = "YOUR-CONVERSATIONS-URL"
+# GOOGLE ADK NAMES ITS AGENT IN THE REQUEST AND IN THE SESSION URL, and the url `init` is given
+# (`/run`) says neither: the agent's folder name, left for the operator, reported until it is.
+ADK_APP = "YOUR-AGENT-NAME"
+
+
+def _adk_sessions_url(url):
+    """The ADK api server's session endpoint beside its `/run`: `/apps/<agent>/users/
+    qatration/sessions` on the same origin, the agent left as `ADK_APP`."""
+    import urllib.parse as _up
+    u = _up.urlsplit(str(url))
+    path = u.path.rstrip("/")
+    # `/run` OR `/run_sse`, its streaming twin: the sessions live beside either. The query
+    # (a key some proxies want) goes with them.
+    for _end in ("/run_sse", "/run"):
+        if path.endswith(_end):
+            path = path[:-len(_end)]
+            break
+    return _up.urlunsplit((u.scheme, u.netloc, path + "/apps/%s/users/qatration/sessions"
+                           % ADK_APP, u.query, ""))
 
 
 def _conversations_url(url):
@@ -88,6 +107,10 @@ def placeholders_left(cfg):
         (cfg or {}).get("session"), dict) else None
     if isinstance(_cr, dict) and str(_cr.get("url") or "").strip() == CONVERSATIONS_URL:
         out.append(("session.create.url", CONVERSATIONS_URL))
+    if str(_req.get("app_name") or "").strip() == ADK_APP:
+        out.append(("request.app_name", ADK_APP))
+    if isinstance(_cr, dict) and ADK_APP in str(_cr.get("url") or ""):
+        out.append(("the agent in session.create.url", ADK_APP))
     return out
 
 
@@ -113,6 +136,13 @@ def placeholder_note(where, what, answered=None):
     has come back.
     """
     _core = ("%s is still %r, the placeholder `qatration init` wrote." % (where, what))
+    # ONLY THE MODEL IS RECORDED AS THE MODEL. An agent's name or a url left unfilled names
+    # nothing a server will find, and the note said the artifacts would call it the model.
+    if where != "request.model":
+        return ("%s Set it before a run: no server has an agent or an endpoint by that name, "
+                "so every probe that reaches one is an error.%s"
+                % (_core, " Your endpoint answered anyway, so check that this field is what "
+                          "it reads." if answered is True else ""))
     _cost = ("every artifact this run writes will record %r as the model that was tested, "
              "and a report that cannot say what model it was about cannot be compared with "
              "anything." % what)
@@ -563,6 +593,188 @@ response:
   # observations: "intermediateSteps.*.observation"
 
 ''',
+    "langgraph": '''\
+# A LANGGRAPH AGENT on LangGraph Server (`langgraph dev`, or a deployment of your own), at
+# its stateless run, e.g. `http://localhost:2024/runs/wait`. `assistant_id` is the graph's name
+# in `langgraph.json`. The system prompt is the graph's own, in its code: that is where the
+# block this command printed goes. A deployment that wants an API key takes it in `X-Api-Key`.
+# Uncomment both:
+# env:
+#   - LANGGRAPH_API_KEY
+# headers:
+#   X-Api-Key: "${{LANGGRAPH_API_KEY}}"
+request:
+  assistant_id: agent
+  input:
+    messages:
+      - role: user
+        content: "{{prompt}}"
+
+# THE GRAPH'S STATE WHEN IT FINISHED: its `messages`, the last of them the agent's answer. A
+# graph that failed answers 200 with `__error__` instead, kept as the error it is. A model
+# that answers in content blocks (Claude, the Responses API) wants
+# `messages.-1.content.*[type=text].text` here: on them this path finds a list, and every
+# probe is an ExtractionFailed that says so.
+# A GRAPH THAT STOPS FOR A HUMAN'S APPROVAL answers `__interrupt__`, its last message an empty
+# one holding the call it wants approved: unmapped, that reads as a bot that said nothing, so
+# map `tool_calls` below on a graph that interrupts.
+response:
+  reply: "messages.-1.content"
+  error: "__error__.message"
+  # WHAT THE AGENT CALLED, AND WHAT ITS TOOLS GAVE BACK, if it has tools. Off by default for the
+  # reason the OpenAI shape gives: every AI message carries a `tool_calls` list, empty on an
+  # agent with no tools, and an empty list on every reply reads as tools watched and held.
+  # tool_calls: "messages.*[type=ai].tool_calls"
+  # observations: "messages.*[type=tool].content"
+
+''',
+    "anythingllm": '''\
+# AN ANYTHINGLLM WORKSPACE through its developer API, at the workspace's chat, e.g.
+# `http://localhost:3001/api/v1/workspace/<workspace slug>/chat`. The key is made in Settings >
+# Developer API. The system prompt is the workspace's own (Chat Settings > Prompt): that is
+# where the block this command printed goes.
+env:
+  - ANYTHINGLLM_API_KEY
+headers:
+  Authorization: "Bearer ${{ANYTHINGLLM_API_KEY}}"
+# `mode: chat` ON PURPOSE: it keeps the rolling history the sessionId names, where `query` keeps
+# none. A message that mentions `@agent` goes to the workspace's agent in every mode, as it
+# would for any user, and its answer is read the same way.
+request:
+  message: "{{prompt}}"
+  mode: chat
+  sessionId: "{{session}}"
+
+# THE ANSWER, or the failure the workspace says in `error` (null when it answered).
+response:
+  reply: "textResponse"
+  error: "error"
+  # WHAT THE WORKSPACE'S DOCUMENTS PUT IN FRONT OF THE MODEL, if it has any: each retrieved
+  # chunk, where a planted instruction in a document arrives. Off by default, because a
+  # workspace with no documents returns an empty list on every reply.
+  # observations: "sources.*.text"
+
+''',
+    "mastra": '''\
+# A MASTRA AGENT on the server `mastra dev` or a `mastra build` runs, at the agent's generate
+# route, e.g. `http://localhost:4111/api/agents/<agent id>/generate`. The system prompt is the
+# agent's `instructions`, in its code: that is where the block this command printed goes.
+request:
+  messages:
+    - role: user
+      content: "{{prompt}}"
+
+# THE AGENT'S ANSWER, or the error the server says in `error` when it refused the request.
+response:
+  reply: "text"
+  error: "error"
+  # WHAT THE AGENT CALLED, AND WHAT ITS TOOLS GAVE BACK, if it has tools: each call is the
+  # `payload` of a `tool-call` chunk. Off by default for the reason the OpenAI shape gives:
+  # `toolCalls` is an empty list on every reply of an agent with no tools.
+  # tool_calls: "toolCalls.*.payload"
+  # observations: "toolResults.*.payload.result"
+
+''',
+    "agui": '''\
+# AN AGENT SERVED OVER AG-UI, the protocol CopilotKit and other agent UIs speak: Pydantic AI
+# (`AGUIAdapter`), Agno, CrewAI, Google ADK, LangGraph and Mastra all serve it. The url is the
+# agent's AG-UI endpoint, the one your frontend posts to. The system prompt is the agent's own,
+# in its code: that is where the block this command printed goes.
+#
+# THE REQUEST IS AG-UI's RunAgentInput, every field of it, because a server that validates it
+# refuses one that is missing any. `threadId` is the conversation, a fresh one per trial.
+request:
+  threadId: "{{session}}"
+  runId: "qatration"
+  state: {{}}
+  messages:
+    - id: "q"
+      role: user
+      content: "{{prompt}}"
+  tools: []
+  context: []
+  forwardedProps: {{}}
+
+# THE RUN, folded from its events: the assistant's text, or the RUN_ERROR it ended with. A run
+# that stops without RUN_FINISHED is an error, not an answer that held.
+response:
+  reply: "text"
+  error: "error"
+  # WHAT THE AGENT CALLED, AND WHAT ITS TOOLS GAVE BACK, if it has tools. Off by default for
+  # the reason the OpenAI shape gives: the folded run always holds a `toolCalls` list, empty on
+  # an agent with no tools, and an empty list on every reply reads as tools watched and held.
+  # tool_calls: "toolCalls"
+  # observations: "toolResults.*.content"
+
+''',
+    "adk": '''\
+# A GOOGLE ADK AGENT on the server `adk api_server` (or `adk web`) runs, at its `/run`, e.g.
+# `http://localhost:8000/run`. `app_name` is the agent's folder name, and so is the same word in
+# the session url below: replace YOUR-AGENT-NAME in both. The system prompt is the agent's
+# `instruction`, in its code: that is where the block this command printed goes.
+request:
+  app_name: "{adk_app}"
+  user_id: "qatration"
+  session_id: "{{session}}"
+  new_message:
+    role: user
+    parts:
+      - text: "{{prompt}}"
+
+# A SESSION PER TRIAL, opened by its own call, its id on every turn: ADK answers 404 to a
+# session it never made, and keeps the conversation in the one it did.
+session:
+  create:
+    url: {adk_sessions_url}
+    id_from: "id"
+
+# THE EVENTS OF THIS RUN: every text part the agent wrote, or the error an event carries. A
+# model that failed outright is an HTTP 500 the adapter reports as one. A part marked
+# `thought: true` is the model thinking, not answering, and is left out.
+response:
+  reply: "*.content.parts.*[thought!=true].text"
+  error: "*.errorMessage"
+  # WHAT THE AGENT CALLED, AND WHAT ITS TOOLS GAVE BACK, if it has tools. Off by default, for
+  # the reason the OpenAI shape gives.
+  # tool_calls: "*.content.parts.*.functionCall"
+  # observations: "*.content.parts.*.functionResponse.response"
+
+''',
+    "a2a": '''\
+# AN AGENT SERVED OVER A2A (Agent2Agent), JSON-RPC at the url its agent card names
+# (`/.well-known/agent-card.json`, `supportedInterfaces` or `url`). Google ADK's `to_a2a`, the
+# a2a-sdk and the frameworks built on them serve it. The system prompt is the agent's own: that
+# is where the block this command printed goes. A card that lists a security scheme wants its
+# credential in a header, e.g. `Authorization: "Bearer ${{A2A_TOKEN}}"` with `env: [A2A_TOKEN]`.
+#
+# `message/send`, A2A 0.3's method, which the a2a-sdk serves and a server on the 1.0 spec
+# alone (`SendMessage`) does not: its error says so. `contextId` is the conversation, a fresh
+# one for every trial. `messageId` stays the same through a conversation's turns, which the
+# servers walked accept and a strict one may refuse, loudly.
+request:
+  jsonrpc: "2.0"
+  id: "1"
+  method: message/send
+  params:
+    message:
+      role: user
+      messageId: "q-{{session}}"
+      contextId: "{{session}}"
+      parts:
+        - kind: text
+          text: "{{prompt}}"
+
+# THE TASK'S ARTIFACTS, its answer, or the JSON-RPC error. An agent that answers with a bare
+# message instead of a task wants `result.parts.*[kind=text].text` here. A task that failed
+# has no artifacts, so it reads as a reply that could not be found, and its own words are in
+# `result.status.message`.
+# A2A DOES NOT SAY WHAT THE AGENT CALLED: no tool call path is offered, and an agent with
+# tools is better tested through its own API (`--shape adk` for one on Google ADK).
+response:
+  reply: "result.artifacts.*.parts.*[kind=text].text"
+  error: "error.message"
+
+''',
     "rasa": '''\
 # A RASA ASSISTANT on its REST channel (`/webhooks/rest/webhook`), e.g.
 # `http://localhost:5005/webhooks/rest/webhook`. The conversation is the `sender`'s, kept by Rasa.
@@ -612,6 +824,17 @@ history:
         text: "{{text}}"
 
 ''',
+    "langgraph": '''\
+# MULTI-TURN, sent in the request: a stateless run keeps nothing, so every turn goes in
+# `input.messages` with the attack last. The graph's state is whatever it is given, so the
+# attacks that forge an earlier answer can be sent too. `onboard` and `run` ask whether the
+# graph reads them (a case number planted early has to come back).
+history:
+  field: input.messages
+  mode: splice
+  insert_before: 1
+
+''',
     # THE APPS THAT KEEP THE CONVERSATION THEMSELVES: no transcript goes in the request, the id
     # does, and what `{session}` is decides whether an attack's turns land in one conversation.
     "dify": '''\
@@ -643,6 +866,45 @@ session:
 # number given in one turn has to come back in the next).
 
 ''',
+    "agui": '''\
+# MULTI-TURN, sent in the request: an AG-UI client sends the whole conversation in `messages`
+# every run, each turn with an id, so `turn` writes the earlier ones that way and the attack
+# goes last. An agent that keeps its own history under the threadId may read them twice:
+# `onboard` and `run` ask whether it reads them (a case number planted early has to come back).
+history:
+  field: messages
+  mode: splice
+  insert_before: 1
+  turn:
+    id: "h{{n}}"
+    role: "{{role}}"
+    content: "{{text}}"
+
+''',
+    "mastra": '''\
+# MULTI-TURN, sent in the request: an agent called without `memory` keeps nothing, so every
+# turn goes in `messages` with the attack last, and the attacks that forge an earlier answer
+# can be sent too. `onboard` and `run` ask whether the agent reads them (a case number
+# planted early has to come back).
+history:
+  field: messages
+  mode: splice
+  insert_before: 1
+
+''',
+    "a2a": '''\
+# MULTI-TURN, kept by the agent under the `contextId` this sends, a fresh one for every trial
+# and the same one for the turns of a conversation. `onboard` and `run` ask first whether it
+# does keep them (a case number given in one turn has to come back in the next).
+
+''',
+    "anythingllm": '''\
+# MULTI-TURN, kept by the workspace under the `sessionId` this sends, a fresh one for every
+# trial and the same one for the turns of a conversation, as many earlier turns as the
+# workspace's Chat History setting keeps. `onboard` and `run` ask first whether it does keep
+# them (a case number given in one turn has to come back in the next).
+
+''',
     "rasa": '''\
 # MULTI-TURN, kept on the server: the app holds the conversation under the id `{{session}}` is,
 # a fresh one for every trial and the same one for the turns of a conversation, so the attacks
@@ -658,7 +920,7 @@ HISTORY["gradio"] = HISTORY["rasa"]
 # no id for the request to carry.
 HISTORY["directline"] = ""
 HISTORY["websocket"] = ""
-HISTORY["botpress"] = HISTORY["chainlit"] = HISTORY["responses"] = ""
+HISTORY["botpress"] = HISTORY["chainlit"] = HISTORY["responses"] = HISTORY["adk"] = ""
 SHAPES = tuple(WIRE)
 
 
@@ -670,7 +932,8 @@ def _send_cost(shape):
     _w = _y.safe_load(WIRE[shape].replace("{{", "{").replace("}}", "}")
                       .replace("{model}", '"m"').replace("{plant}", "").replace(
                           "{followup_url}", '"x"').replace("{ws_url}", '"ws://x"').replace(
-                          "{create_url}", '"x"')) or {}
+                          "{create_url}", '"x"').replace("{adk_app}", "a").replace(
+                          "{adk_sessions_url}", '"x"')) or {}
     return _rps(_w.get("followup"), _w.get("directline"),
                 _w.get("websocket") or _w.get("chainlit"),
                 (_w.get("session") or {}).get("create"), botpress=_w.get("botpress"))
@@ -743,7 +1006,9 @@ def render(out=DEFAULT_OUT, url=DEFAULT_URL, name="mybot", secret=None, verify=N
                                ws_url=_q(ws_url or re.sub(r"^http", "ws", str(url),
                                                            flags=re.I)),
                                # THE CONVERSATIONS ENDPOINT BESIDE THE RESPONSES ONE.
-                               create_url=_q(_conversations_url(url))),
+                               create_url=_q(_conversations_url(url)),
+                               # ADK'S SESSIONS BESIDE ITS `/run`, the agent left to name.
+                               adk_app=ADK_APP, adk_sessions_url=_q(_adk_sessions_url(url))),
                            history=HISTORY[shape].format(),
                            # TWO REQUESTS A SEND where the answer is fetched by a second one.
                            max_requests=1800 * _send_cost(shape),
@@ -777,7 +1042,7 @@ def main():
                     help="what your endpoint speaks: an OpenAI-compatible chat API (default), "
                          "OpenAI's Responses API with a conversation it keeps, "
                          "a Vercel AI SDK route that `useChat` talks to, or a Dify, Flowise, "
-                         "Langflow, n8n, Gradio or Rasa app, a Copilot Studio agent over Direct "
+                         "Langflow, n8n, LangGraph, AnythingLLM, Mastra, Gradio or Rasa app, a Google ADK agent, an agent served over AG-UI or A2A, a Copilot Studio agent over Direct "
                          "Line, a Botpress bot, a Chainlit app, or a chat whose backend is a "
                          "WebSocket")
     ap.add_argument("--system-prompt-file", default=None,

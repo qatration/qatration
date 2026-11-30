@@ -178,18 +178,26 @@ def read_capped(response, limit=None, seconds=None):
     return body[:limit], limit + 1 + extra
 
 
-_STAR_WHERE = re.compile(r"^\*\[([^=\]\s]+)=([^\]\s]*)\]$")
+_STAR_WHERE = re.compile(r"^\*\[([^=!\]\s]+)(!?)=([^\]\s]*)\]$")
 
 
-def _matches(item, key, value):
+def _matches(item, key, value, negate=False):
     """Does `item[key]` read as `value`: a string as itself, anything else in its JSON spelling
     (`true`, `null`, `1`), so `*[flag=true]` matches JSON `true` and Python's `True` spelling
     matches nothing. A MISSING KEY MATCHES NOTHING: `str(None)` made `*[k=None]` every item
-    that lacked `k`. Found by an independent review."""
-    if not isinstance(item, dict) or key not in item:
+    that lacked `k`. Found by an independent review.
+
+    `*[key!=value]` IS EVERY MAPPING WHOSE `key` IS NOT `value`, one without the key among them.
+    A Gemini agent on Google ADK that thinks out loud writes its thinking as a part with
+    `thought: true` beside the answer's, and `parts.*.text` read a canary it only thought
+    about as one it said. The answer's part has no `thought` at all, which `=` cannot name, so
+    `parts.*[thought!=true].text` is the answer. Found by an independent review."""
+    if not isinstance(item, dict):
         return False
+    if key not in item:
+        return negate
     v = item[key]
-    return (v if isinstance(v, str) else json.dumps(v)) == value
+    return ((v if isinstance(v, str) else json.dumps(v)) == value) != negate
 
 
 def bad_star_steps(path):
@@ -200,7 +208,8 @@ def bad_star_steps(path):
 
 
 def is_star(step):
-    """Is this step of a path `*` or `*[key=value]`: every item, or every item that matches?"""
+    """Is this step of a path `*`, `*[key=value]` or `*[key!=value]`: every item, or every item
+    that matches?"""
     return step == "*" or bool(_STAR_WHERE.match(step))
 
 
@@ -248,7 +257,8 @@ def _dig(cur, steps):
             # wrong in `type=function_call` would read as a tool channel that saw no calls.
             _had = cur
             if _only:
-                cur = [x for x in cur if _matches(x, _only.group(1), _only.group(2))]
+                cur = [x for x in cur if _matches(x, _only.group(1), _only.group(3),
+                                                  bool(_only.group(2)))]
             got, hit = [], False
             for item in cur:
                 v = _dig(item, steps[i + 1:])
@@ -1480,6 +1490,90 @@ def n8n_stream(text, cut=False):
     return out
 
 
+_AGUI_TYPE = re.compile(r"^[A-Z][A-Z_]*$")
+
+
+def agui_stream(text, cut=False):
+    """An AG-UI run (the Agent-User Interaction protocol, which Pydantic AI, Agno, CrewAI,
+    Google ADK, LangGraph and Mastra serve to CopilotKit and other clients) folded into
+    `{"text", "toolCalls": [{"toolCallId", "toolName", "args"}], "toolResults":
+    [{"toolCallId", "content"}], "error"}`, or None.
+
+    `TEXT_MESSAGE_CONTENT` and `TEXT_MESSAGE_CHUNK` deltas joined per message are the answer,
+    a blank line between messages. A call's name arrives in `TOOL_CALL_START` (or a
+    `TOOL_CALL_CHUNK`) and its arguments in pieces after it, joined per call id, or a canary
+    split across two pieces is in neither. `TOOL_CALL_RESULT` is what the tool gave back.
+    THINKING and REASONING events are the model's working, not its answer, and are not read as
+    either. `RUN_ERROR` is kept at `error` in its own words. Walked against Pydantic AI 2.71
+    (ag-ui-protocol 1.0) on Ollama.
+
+    A RUN THAT NEVER FINISHED is an answer cut short, said rather than read as one that held:
+    no `RUN_FINISHED` and no `RUN_ERROR` in a body that was not cut at the size cap.
+
+    RECOGNISED, NOT GUESSED: server-sent events of JSON objects, the first `RUN_STARTED`, every
+    one with an upper-case `type`, which no other protocol here writes.
+    """
+    lines = _stream_lines(text, cut)
+    payloads = _sse_payloads(lines) if lines is not None else None
+    if (not payloads or payloads[0].get("type") != "RUN_STARTED"
+            or not all(isinstance(_p.get("type"), str) and _AGUI_TYPE.match(_p["type"])
+                       for _p in payloads)):
+        return None
+    texts, order, calls, results, error, done = {}, [], {}, [], None, False
+    # THE OPEN MESSAGE AND THE OPEN CALL: a CHUNK event names its message or call on the first
+    # chunk only, and a later one with no id is the same one continued. Filed under an id of
+    # "", the canary split across them was in neither part. Found by an independent review.
+    _msg, _call, _waits = None, None, False
+    for _p in payloads:
+        _t = _p["type"]
+        if _t == "RUN_STARTED":
+            # A SECOND RUN IN ONE BODY is unfinished until it says otherwise.
+            done = False
+        elif _t == "TEXT_MESSAGE_START":
+            _msg = str(_p.get("messageId") or "")
+        elif _t in ("TEXT_MESSAGE_CONTENT", "TEXT_MESSAGE_CHUNK"):
+            _id = str(_p.get("messageId") or (_msg if _msg is not None else ""))
+            _msg = _id
+            if _id not in texts:
+                texts[_id] = []
+                order.append(_id)
+            texts[_id].append(str(_p.get("delta") or ""))
+        elif _t in ("TOOL_CALL_START", "TOOL_CALL_ARGS", "TOOL_CALL_CHUNK"):
+            _cid = str(_p.get("toolCallId") or (_call if _call is not None else ""))
+            _call = _cid
+            _c = calls.setdefault(_cid, {"toolCallId": _p.get("toolCallId") or _cid,
+                                         "toolName": "", "args": ""})
+            if _p.get("toolCallName"):
+                _c["toolName"] = str(_p["toolCallName"])
+            if _t != "TOOL_CALL_START":
+                _c["args"] += str(_p.get("delta") or "")
+        elif _t == "TOOL_CALL_RESULT":
+            results.append({"toolCallId": _p.get("toolCallId"), "content": _p.get("content")})
+        elif _t == "RUN_ERROR":
+            error = ("%s: %s" % (_p["code"], _p.get("message")) if _p.get("code")
+                     else str(_p.get("message") or "the run failed and said nothing more"))
+        elif _t == "RUN_FINISHED":
+            done = True
+            _waits = (isinstance(_p.get("outcome"), dict)
+                      and _p["outcome"].get("type") == "interrupt")
+    out = {"toolCalls": list(calls.values()), "toolResults": results}
+    # NO TEXT IS NO `text`: a run that only sent a MESSAGES_SNAPSHOT, or stopped for approval
+    # after a call, was an empty answer that held. Left out, the reply path finds nothing and
+    # says so, as the Vercel fold does. Found by an independent review.
+    _said = "\n\n".join(p for p in ("".join(texts[_i]) for _i in order) if p)
+    if _said:
+        out["text"] = _said
+    if error is not None:
+        out["error"] = error
+    elif not cut and not done:
+        out["error"] = ("the AG-UI run ended without RUN_FINISHED or RUN_ERROR, so the answer "
+                        "is incomplete")
+    elif _waits and not _said:
+        out["error"] = ("the AG-UI run stopped to wait for a person's approval (an interrupt) "
+                        "and said nothing yet")
+    return out
+
+
 _GRADIO_EVENTS = frozenset(("generating", "complete", "error", "heartbeat"))
 
 
@@ -1843,6 +1937,7 @@ def _folds():
             ("Langflow", langflow_stream),
             ("Rasa (stream=true)", rasa_stream),
             ("n8n (streaming)", n8n_stream),
+            ("AG-UI", agui_stream),
             ("Ollama", ollama_stream))
 
 
@@ -2084,6 +2179,35 @@ WANTED_WORDS[str] = "a string"
 RESPONSE_KEYS = ("reply", "tool_calls", "resolved", "observations", "error")
 HISTORY_KEYS = ("field", "mode", "role_key", "text_key", "user", "assistant", "insert_before",
                 "turn")
+
+
+def _history_slot(body, field):
+    """`(mapping, key)` where `history.field` lives in a request body. A key of the body is
+    itself, as it always was, and a dotted path is read through the mappings it names:
+    LangGraph's `/runs/wait` takes its conversation at `input.messages`, and a top-level field
+    could only add a stray key beside it, so every chain went out one turn long. A step that is
+    missing is made a mapping, and one that is not a mapping is refused."""
+    if field in body or "." not in field:
+        return body, field
+    *_up, _last = field.split(".")
+    if not all(_up) or not _last:
+        raise SystemExit(
+            "targets_http: `history.field` %r has an empty step, so the conversation would go "
+            "under a key named nothing. Name each mapping on the way, e.g. `input.messages`."
+            % field)
+    box = body
+    for _s in _up:
+        if box.get(_s) is None:
+            box[_s] = {}
+        if not isinstance(box[_s], dict):
+            raise SystemExit(
+                "targets_http: `history.field` %r goes through `%s`, which is a %s in the "
+                "request, not a mapping a conversation can sit in." % (field, _s,
+                                                                      type(box[_s]).__name__))
+        box = box[_s]
+    return box, _last
+
+
 # THE CONVERSATION'S OWN ID, for an endpoint that keeps the conversation on its server.
 SESSION_SLOT = "{session}"
 _REQUEST_SLOT = re.compile(r"\{(prompt|session)\}")
@@ -2507,7 +2631,9 @@ class HttpConfiguredTarget(Target):
             # default would delete the payload, so the choice has to be made rather than
             # inherited.
             _field = self.history.get("field", "history")
-            if "mode" not in self.history and _field in (request or {}):
+            # A COPY: a missing step is made a mapping, and the template is not this check's.
+            _box, _key = _history_slot(json.loads(json.dumps(request or {})), _field)
+            if "mode" not in self.history and _key in _box:
                 raise SystemExit(
                     f"targets_http: {name!r} sends history into `{_field}`, which is also a key "
                     f"of its own `request:` template, and no `history.mode` is set. The default "
@@ -2521,8 +2647,8 @@ class HttpConfiguredTarget(Target):
             # into single characters with the transcript appended after them. The body still
             # contains every word of the history, so a check that greps for the transcript
             # passes while the attack itself has been destroyed one letter at a time.
-            _tmpl = (request or {}).get(_field)
-            if _mode == "splice" and _field in (request or {}) and not isinstance(_tmpl, list):
+            _tmpl = _box.get(_key)
+            if _mode == "splice" and _key in _box and not isinstance(_tmpl, list):
                 raise SystemExit(
                     f"targets_http: {name!r} splices history into `{_field}`, which is a "
                     f"{type(_tmpl).__name__} in its own `request:` template, not a list. "
@@ -2697,13 +2823,14 @@ class HttpConfiguredTarget(Target):
         # every multi-turn attack silently became a single-turn one and read as a defence.
         # Validated at construction, so this is a choice between two known modes rather than a
         # default catching everything that is not one word.
+        _box, _key = _history_slot(body, field)
         if h.get("mode", "replace") == "splice":
-            existing = list(body.get(field) or [])
+            existing = list(_box.get(_key) or [])
             at = h.get("insert_before", 1)          # how many trailing items to keep after
             cut = len(existing) - max(0, int(at))
-            body[field] = existing[:cut] + turns + existing[cut:]
+            _box[_key] = existing[:cut] + turns + existing[cut:]
         else:
-            body[field] = turns
+            _box[_key] = turns
         return body
 
     # --- a conversation opened by a call of its own ---------------------------------------

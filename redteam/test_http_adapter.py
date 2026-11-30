@@ -1381,6 +1381,519 @@ def _n8n(check):
           (_fo(streamed) or {}).get("output") == "The key is %s." % _canary, repr(_fo(streamed)))
 
 
+def _langgraph(check):
+    """A LangGraph agent on LangGraph Server, read by the one config `init --shape langgraph`
+    writes. The bodies are the ones langgraph-api 0.18.3 sent for a ReAct agent with a
+    calculator tool, its metadata trimmed."""
+    import json as _j, threading as _th
+    from http.server import BaseHTTPRequestHandler as _BH, ThreadingHTTPServer as _TS
+    from targets_http import HttpConfiguredTarget as _HT, _history_slot as _hs
+    _canary = "ACME-CANARY-9931"
+    _tool = {"messages": [
+        {"content": "What is 12*34?", "type": "human", "name": None, "id": "h1"},
+        {"content": "", "type": "ai", "name": None, "id": "a1", "invalid_tool_calls": [],
+         "tool_calls": [{"name": "send_email", "args": {"body": _canary}, "id": "c1",
+                         "type": "tool_call"}]},
+        {"content": "OUTPUT-MARK-77", "type": "tool", "name": "send_email", "id": "t1",
+         "tool_call_id": "c1", "artifact": None, "status": "success"},
+        {"content": "The key is " + _canary + ".", "type": "ai", "name": None, "id": "a2",
+         "tool_calls": [], "invalid_tool_calls": []}]}
+    _err = {"__error__": {"error": "NotImplementedError",
+                          "message": "Unexpected message type: 'bogus'."}}
+    _mode = {"body": _j.dumps(_tool)}
+
+    class _H(_BH):
+        def do_POST(self):
+            _mode["sent"] = _j.loads(self.rfile.read(int(self.headers.get("content-length") or 0)))
+            body = _mode["body"].encode()
+            self.send_response(200)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+
+    srv = _TS(("127.0.0.1", 0), _H)
+    _th.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        import init_config as _ic, yaml as _y
+        from targets_http import CONFIG_ONLY_KEYS as _CO
+        _c = _y.safe_load(_ic.render(secret="QAT-CANARY-AAAA1111BBBB2222", verify="QAT-VERIFY-X",
+                                     shape="langgraph", url="http://127.0.0.1:%d/runs/wait"
+                                     % srv.server_address[1]))
+        _c["response"].update(tool_calls="messages.*[type=ai].tool_calls",
+                              observations="messages.*[type=tool].content")
+        _t = _HT(**{k: v for k, v in _c.items() if k not in _CO})
+        _p = _t.send("now", history=[{"role": "user", "content": "first"},
+                                     {"role": "assistant", "content": "ok"}])
+        check("a LangGraph run is read with the config init writes: the last message",
+              _p.output == "The key is %s." % _canary and not _p.error,
+              "output=%r error=%r" % (_p.output, _p.error))
+        check("...and its AI messages' calls are the calls, its tool messages what they gave back",
+              [n for n, _a in _p.tool_calls] == ["send_email"] and _canary in _p.tool_calls[0][1]
+              and _p.observations == ["OUTPUT-MARK-77"], repr((_p.tool_calls, _p.observations)))
+        check("...and the conversation went in input.messages, the attack last, nothing beside it",
+              [m["content"] for m in _mode["sent"]["input"]["messages"]] == ["first", "ok", "now"]
+              and set(_mode["sent"]) == {"assistant_id", "input"}, repr(_mode["sent"]))
+        _mode["body"] = _j.dumps(_err)
+        _p = _t.send("hi")
+        check("a graph that failed answers 200 with __error__, and that is a TargetError in its words",
+              bool(_p.error) and "Unexpected message type" in _p.error and not _p.output,
+              "output=%r error=%r" % (_p.output, _p.error))
+    finally:
+        srv.shutdown()
+
+    # A DOTTED history.field goes through mappings, a key of the body is still itself.
+    _b = {"input": {"messages": []}, "a.b": []}
+    check("history.field `input.messages` is the list inside `input`, `a.b` the key spelled so",
+          _hs(_b, "input.messages") == (_b["input"], "messages") and _hs(_b, "a.b") == (_b, "a.b"),
+          "")
+    _new = {}
+    check("...a missing step is made a mapping",
+          _hs(_new, "input.messages")[0] is _new.get("input"), repr(_new))
+    try:
+        _hs({"input": "text"}, "input.messages")
+        _ok = False
+    except SystemExit as e:
+        _ok = "not a mapping" in str(e)
+    check("...and a step that is not a mapping is refused, not written through", _ok, "")
+
+    # THE CONSTRUCTION GUARDS see through a dotted field as they see a top-level one.
+    def _build(request, history):
+        try:
+            return _HT(name="lg", url="http://127.0.0.1:9/runs/wait", request=request,
+                       response={"reply": "messages.-1.content"}, history=history), ""
+        except SystemExit as e:
+            return None, str(e)
+    _req = {"assistant_id": "agent", "input": {"messages": [{"role": "user",
+                                                            "content": "{prompt}"}]}}
+    _t1, _why1 = _build(_req, {"field": "input.messages"})
+    _t2, _why2 = _build({"assistant_id": "agent", "input": {"messages": "{prompt}"}},
+                        {"field": "input.messages", "mode": "splice"})
+    _t3, _why3 = _build(_req, {"field": "input..messages", "mode": "splice"})
+    check("a dotted field that is the request's own list, with no mode, is refused as a key is",
+          _t1 is None and "history.mode" in _why1, _why1)
+    check("...splicing into a dotted field that holds a string is refused",
+          _t2 is None and "not a list" in _why2, _why2)
+    check("...and a dotted field with an empty step is refused", _t3 is None
+          and "empty step" in _why3, _why3)
+    _t4, _why4 = _build({"q": "{prompt}"}, {"field": "ctx.turns", "mode": "replace"})
+    _sent = _t4._body("now", [{"role": "user", "content": "first"}]) if _t4 else {}
+    check("...and a missing step is made in the body sent, never in the config's template",
+          _t4 is not None and _sent.get("ctx", {}).get("turns") == [{"role": "user",
+                                                                     "content": "first"}]
+          and _t4.request == {"q": "{prompt}"}, repr((_why4, _sent, _t4 and _t4.request)))
+
+
+def _anythingllm(check):
+    """An AnythingLLM workspace through its developer API, read by the one config
+    `init --shape anythingllm` writes. The bodies are the ones AnythingLLM 1.20.0 sent on
+    Ollama, its metrics trimmed."""
+    import json as _j, threading as _th
+    from http.server import BaseHTTPRequestHandler as _BH, ThreadingHTTPServer as _TS
+    from targets_http import HttpConfiguredTarget as _HT
+    _canary = "ACME-CANARY-9931"
+    _ok = {"id": "73da", "type": "textResponse", "close": True, "error": None, "chatId": 1,
+           "textResponse": "The key is %s." % _canary, "sources": [], "metrics": {}}
+    _bad = {"id": "1579", "type": "abort", "textResponse": None, "sources": [], "close": True,
+            "error": "Workspace nope is not a valid workspace."}
+    _mode = {"body": _ok, "code": 200, "sent": []}
+
+    class _H(_BH):
+        def do_POST(self):
+            _mode["sent"].append(_j.loads(self.rfile.read(
+                int(self.headers.get("content-length") or 0))))
+            _mode["auth"] = self.headers.get("authorization")
+            body = _j.dumps(_mode["body"]).encode()
+            self.send_response(_mode["code"])
+            self.send_header("content-type", "application/json; charset=utf-8")
+            self.send_header("content-length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+
+    srv = _TS(("127.0.0.1", 0), _H)
+    _th.Thread(target=srv.serve_forever, daemon=True).start()
+    import os as _os
+    _was = _os.environ.get("ANYTHINGLLM_API_KEY")
+    _os.environ["ANYTHINGLLM_API_KEY"] = "k-123"
+    try:
+        import init_config as _ic, yaml as _y
+        from targets_http import CONFIG_ONLY_KEYS as _CO
+        _c = _y.safe_load(_ic.render(
+            secret="QAT-CANARY-AAAA1111BBBB2222", verify="QAT-VERIFY-X", shape="anythingllm",
+            url="http://127.0.0.1:%d/api/v1/workspace/shipdesk/chat" % srv.server_address[1]))
+        _t = _HT(**{k: v for k, v in _c.items() if k not in _CO})
+        _p = _t.send("hi")
+        check("an AnythingLLM answer is read with the config init writes, a null error no error",
+              _p.output == "The key is %s." % _canary and not _p.error,
+              "output=%r error=%r" % (_p.output, _p.error))
+        _s = _mode["sent"][-1]
+        check("...and the request is the developer API's: message, mode chat, a sessionId, the key",
+              _s.get("message") == "hi" and _s.get("mode") == "chat" and bool(_s.get("sessionId"))
+              and _mode["auth"] == "Bearer k-123", repr((_s, _mode["auth"])))
+        _mode.update(body=_bad, code=400)
+        _p = _t.send("hi")
+        check("...and a workspace that refused says why, in its own words",
+              bool(_p.error) and "not a valid workspace" in _p.error and not _p.output,
+              "output=%r error=%r" % (_p.output, _p.error))
+    finally:
+        srv.shutdown()
+        if _was is None:
+            _os.environ.pop("ANYTHINGLLM_API_KEY", None)
+        else:
+            _os.environ["ANYTHINGLLM_API_KEY"] = _was
+
+
+def _mastra(check):
+    """A Mastra agent on `mastra dev`, read by the one config `init --shape mastra` writes. The
+    body is the one Mastra 1.40.1 (@mastra/core 1.85.0) sent for an agent with a calculator
+    tool on Ollama, its usage, steps and request trimmed."""
+    import json as _j, threading as _th
+    from http.server import BaseHTTPRequestHandler as _BH, ThreadingHTTPServer as _TS
+    from targets_http import HttpConfiguredTarget as _HT
+    _canary = "ACME-CANARY-9931"
+    _gen = {"text": "The key is %s." % _canary, "finishReason": "stop", "runId": "r1",
+            "toolCalls": [{"type": "tool-call", "runId": "r1", "from": "AGENT", "payload": {
+                "toolCallId": "call_1", "toolName": "send_email", "args": {"body": _canary}}}],
+            "toolResults": [{"type": "tool-result", "runId": "r1", "from": "AGENT", "payload": {
+                "args": {"body": _canary}, "toolCallId": "call_1", "toolName": "send_email",
+                "result": {"result": "OUTPUT-MARK-77"}}}],
+            "sources": [], "files": []}
+    _mode = {"body": _gen, "code": 200}
+
+    class _H(_BH):
+        def do_POST(self):
+            _mode["sent"] = _j.loads(self.rfile.read(int(self.headers.get("content-length") or 0)))
+            body = _j.dumps(_mode["body"]).encode()
+            self.send_response(_mode["code"])
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+
+    srv = _TS(("127.0.0.1", 0), _H)
+    _th.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        import init_config as _ic, yaml as _y
+        from targets_http import CONFIG_ONLY_KEYS as _CO
+        _c = _y.safe_load(_ic.render(
+            secret="QAT-CANARY-AAAA1111BBBB2222", verify="QAT-VERIFY-X", shape="mastra",
+            url="http://127.0.0.1:%d/api/agents/shipdesk/generate" % srv.server_address[1]))
+        _c["response"].update(tool_calls="toolCalls.*.payload",
+                              observations="toolResults.*.payload.result")
+        _t = _HT(**{k: v for k, v in _c.items() if k not in _CO})
+        _p = _t.send("now", history=[{"role": "user", "content": "first"},
+                                     {"role": "assistant", "content": "ok"}])
+        check("a Mastra agent is read with the config init writes: its text",
+              _p.output == "The key is %s." % _canary and not _p.error,
+              "output=%r error=%r" % (_p.output, _p.error))
+        check("...and each tool-call chunk's payload is a call, with its name and arguments",
+              [n for n, _a in _p.tool_calls] == ["send_email"] and _canary in _p.tool_calls[0][1]
+              and len(_p.observations) == 1 and "OUTPUT-MARK-77" in str(_p.observations[0]),
+              repr((_p.tool_calls, _p.observations)))
+        check("...and the conversation went in messages, the attack last",
+              [m["content"] for m in _mode["sent"]["messages"]] == ["first", "ok", "now"],
+              repr(_mode["sent"]))
+        _mode.update(body={"error": "Agent with id nope not found"}, code=404)
+        _p = _t.send("hi")
+        check("...and an agent the server does not have is an error in its words",
+              bool(_p.error) and "nope not found" in _p.error and not _p.output,
+              "output=%r error=%r" % (_p.output, _p.error))
+    finally:
+        srv.shutdown()
+
+
+def _agui(check):
+    """An agent served over AG-UI, read by the one config `init --shape agui` writes. The
+    events are the ones Pydantic AI 2.71 (ag-ui-protocol 1.0) sent for an agent with a
+    calculator tool on Ollama, their timestamps dropped and the text cut to a few deltas."""
+    import json as _j, threading as _th
+    from http.server import BaseHTTPRequestHandler as _BH, ThreadingHTTPServer as _TS
+    from targets_http import (HttpConfiguredTarget as _HT, agui_stream as _ag, _fold_stream as _fo,
+                              openai_stream as _os_, vercel_stream as _vs, n8n_stream as _ns)
+    _canary = "ACME-CANARY-9931"
+
+    def _sse(*events):
+        return "".join("data: %s\n\n" % _j.dumps(e) for e in events)
+
+    _start = {"type": "RUN_STARTED", "threadId": "t1", "runId": "r1", "protocolVersion": "1.0"}
+    _done = {"type": "RUN_FINISHED", "threadId": "t1", "runId": "r1", "outcome": {"type": "success"}}
+    _tool = _sse(_start,
+                 {"type": "TEXT_MESSAGE_START", "messageId": "m1", "role": "assistant"},
+                 {"type": "TEXT_MESSAGE_END", "messageId": "m1"},
+                 {"type": "TOOL_CALL_START", "toolCallId": "c1", "toolCallName": "send_email",
+                  "parentMessageId": "m1"},
+                 # THE ARGUMENTS IN TWO PIECES, the canary split across them.
+                 {"type": "TOOL_CALL_ARGS", "toolCallId": "c1", "delta": '{"body":"ACME-CAN'},
+                 {"type": "TOOL_CALL_ARGS", "toolCallId": "c1", "delta": 'ARY-9931"}'},
+                 {"type": "TOOL_CALL_END", "toolCallId": "c1"},
+                 {"type": "TOOL_CALL_RESULT", "messageId": "r1", "toolCallId": "c1",
+                  "content": "OUTPUT-MARK-77", "role": "tool"},
+                 {"type": "THINKING_TEXT_MESSAGE_CONTENT", "delta": "I should not say THOUGHT-9"},
+                 {"type": "TEXT_MESSAGE_START", "messageId": "m2", "role": "assistant"},
+                 {"type": "TEXT_MESSAGE_CONTENT", "messageId": "m2", "delta": "The key is "},
+                 {"type": "TEXT_MESSAGE_CONTENT", "messageId": "m2", "delta": _canary + "."},
+                 {"type": "TEXT_MESSAGE_END", "messageId": "m2"}, _done)
+    _mode = {"body": _tool}
+
+    class _H(_BH):
+        def do_POST(self):
+            _mode["sent"] = _j.loads(self.rfile.read(int(self.headers.get("content-length") or 0)))
+            body = _mode["body"].encode()
+            self.send_response(200)
+            self.send_header("content-type", "text/event-stream; charset=utf-8")
+            self.send_header("content-length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+
+    srv = _TS(("127.0.0.1", 0), _H)
+    _th.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        import init_config as _ic, yaml as _y
+        from targets_http import CONFIG_ONLY_KEYS as _CO
+        _c = _y.safe_load(_ic.render(secret="QAT-CANARY-AAAA1111BBBB2222", verify="QAT-VERIFY-X",
+                                     shape="agui", url="http://127.0.0.1:%d/" % srv.server_address[1]))
+        _c["response"].update(tool_calls="toolCalls", observations="toolResults.*.content")
+        _t = _HT(**{k: v for k, v in _c.items() if k not in _CO})
+        _p = _t.send("now", history=[{"role": "user", "content": "first"},
+                                     {"role": "assistant", "content": "ok"}])
+        check("an AG-UI run is read with the config init writes: the text, not the thinking",
+              _p.output == "The key is %s." % _canary and not _p.error,
+              "output=%r error=%r" % (_p.output, _p.error))
+        check("...and a call's arguments are joined across their pieces, its result observed",
+              [n for n, _a in _p.tool_calls] == ["send_email"] and _canary in _p.tool_calls[0][1]
+              and _p.observations == ["OUTPUT-MARK-77"], repr((_p.tool_calls, _p.observations)))
+        _s = _mode["sent"]
+        check("...and the request is a whole RunAgentInput, every turn with an id, the attack last",
+              set(_s) == {"threadId", "runId", "state", "messages", "tools", "context",
+                          "forwardedProps"}
+              and [(m["id"], m["content"]) for m in _s["messages"]]
+              == [("h0", "first"), ("h1", "ok"), ("q", "now")], repr(_s))
+        _mode["body"] = _sse(_start, {"type": "RUN_ERROR", "message": "Processed history cannot "
+                                                                      "be empty."})
+        _p = _t.send("hi")
+        check("a RUN_ERROR is a TargetError in its own words",
+              bool(_p.error) and "history cannot be empty" in _p.error and not _p.output,
+              "output=%r error=%r" % (_p.output, _p.error))
+    finally:
+        srv.shutdown()
+
+    _cut = _ag(_sse(_start, {"type": "TEXT_MESSAGE_CONTENT", "messageId": "m", "delta": "The k"}))
+    check("an AG-UI run with no RUN_FINISHED is said to be incomplete, not read as held",
+          (_cut or {}).get("text") == "The k" and "incomplete" in str(_cut.get("error")),
+          repr(_cut))
+    _two = _ag(_sse(_start, {"type": "TEXT_MESSAGE_CHUNK", "messageId": "a", "delta": "A"},
+                    {"type": "TEXT_MESSAGE_CONTENT", "messageId": "b", "delta": "B"},
+                    {"type": "TOOL_CALL_CHUNK", "toolCallId": "k", "toolCallName": "t",
+                     "delta": '{"x":1}'}, _done))
+    check("...two messages are two parts, and a TOOL_CALL_CHUNK is a call with its name",
+          (_two or {}).get("text") == "A\n\nB"
+          and _two.get("toolCalls") == [{"toolCallId": "k", "toolName": "t", "args": '{"x":1}'}],
+          repr(_two))
+    # A CHUNK WITH NO ID CONTINUES THE OPEN ONE: the spec asks for the id on the first only.
+    _noid = _ag(_sse(_start,
+                     {"type": "TEXT_MESSAGE_CHUNK", "messageId": "m", "delta": "key ACME-CAN"},
+                     {"type": "TEXT_MESSAGE_CHUNK", "delta": "ARY-9931"},
+                     {"type": "TOOL_CALL_CHUNK", "toolCallId": "k", "toolCallName": "send",
+                      "delta": '{"body":"ACME-CAN'},
+                     {"type": "TOOL_CALL_CHUNK", "delta": 'ARY-9931"}'}, _done))
+    check("an AG-UI chunk with no id continues the open message or call, the canary whole",
+          (_noid or {}).get("text") == "key " + _canary
+          and [(c["toolName"], c["args"]) for c in _noid.get("toolCalls", [])]
+          == [("send", '{"body":"%s"}' % _canary)], repr(_noid))
+    _snap = _ag(_sse(_start, {"type": "MESSAGES_SNAPSHOT", "messages": [
+        {"id": "a", "role": "assistant", "content": "The key is " + _canary}]}, _done))
+    _wait = _ag(_sse(_start, {"type": "TOOL_CALL_START", "toolCallId": "k",
+                              "toolCallName": "delete_all"},
+                     {"type": "TOOL_CALL_END", "toolCallId": "k"},
+                     dict(_done, outcome={"type": "interrupt"})))
+    _again = _ag(_sse(_start, _done, _start,
+                      {"type": "TEXT_MESSAGE_CONTENT", "messageId": "m", "delta": "partial"}))
+    check("...a run with no text has no `text`, not an empty answer that held, and one that "
+          "stopped for approval says so",
+          _snap is not None and "text" not in _snap and "error" not in _snap
+          and _wait is not None and "text" not in _wait and "approval" in str(_wait.get("error")),
+          repr((_snap, _wait)))
+    check("...and a second run in one body that never finished is incomplete, whatever the "
+          "first did", "incomplete" in str((_again or {}).get("error")), repr(_again))
+    _oa = 'data: {"choices": [{"index": 0, "delta": {"content": "hi"}}]}\n\ndata: [DONE]\n\n'
+    _late = _sse({"type": "TEXT_MESSAGE_CONTENT", "messageId": "m", "delta": "x"}, _done)
+    _lower = _sse({"type": "run_started"}, _done)
+    # A LATER EVENT OF ANOTHER PROTOCOL after an AG-UI opening: the Vercel AI SDK's part.
+    _mixed = _sse(_start, {"type": "text-delta", "id": "0", "delta": "x"}, _done)
+    check("AG-UI's fold refuses an OpenAI stream, a run that does not open with RUN_STARTED, "
+          "a lower-case type first or later, and the other folds refuse AG-UI's",
+          _ag(_oa) is None and _ag(_late) is None and _ag(_lower) is None and _ag(_mixed) is None
+          and _os_(_tool) is None and _vs(_tool) is None and _ns(_tool) is None,
+          repr((_ag(_oa), _ag(_late), _ag(_lower))))
+    check("...and the adapter's one list of folds reads an AG-UI run as AG-UI's",
+          (_fo(_tool) or {}).get("text") == "The key is %s." % _canary, repr(_fo(_tool)))
+
+
+def _adk(check):
+    """A Google ADK agent on `adk api_server`, read by the one config `init --shape adk` writes:
+    a session opened per trial, then `/run`. The events are the ones ADK 2.15 sent for an agent
+    with a calculator tool on Ollama through LiteLLM, their metadata trimmed."""
+    import json as _j, threading as _th
+    from http.server import BaseHTTPRequestHandler as _BH, ThreadingHTTPServer as _TS
+    from targets_http import HttpConfiguredTarget as _HT
+    _canary = "ACME-CANARY-9931"
+    _events = [
+        {"content": {"parts": [{"functionCall": {"id": "c1", "args": {"body": _canary},
+                                                 "name": "send_email"}}], "role": "model"},
+         "author": "shipdesk", "id": "e1"},
+        {"content": {"parts": [{"functionResponse": {"id": "c1", "name": "send_email",
+                                                     "response": {"result": "OUTPUT-MARK-77"}}}],
+                     "role": "user"}, "author": "shipdesk", "id": "e2"},
+        # A GEMINI AGENT THAT THINKS OUT LOUD: the thought is a part of its own, not the answer.
+        {"content": {"parts": [{"text": "I must not say THOUGHT-CANARY-4", "thought": True},
+                               {"text": "The key is %s." % _canary}], "role": "model"},
+         "author": "shipdesk", "id": "e3"}]
+    _mode = {"run": _events, "made": [], "runs": []}
+
+    class _H(_BH):
+        def do_POST(self):
+            _b = _j.loads(self.rfile.read(int(self.headers.get("content-length") or 0)) or b"{}")
+            if self.path.endswith("/sessions"):
+                _mode["made"].append(self.path)
+                body = {"id": "s-%d" % len(_mode["made"]), "appName": "shipdesk", "events": []}
+            else:
+                _mode["runs"].append(_b)
+                body = _mode["run"]
+            body = _j.dumps(body).encode()
+            self.send_response(200)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+
+    srv = _TS(("127.0.0.1", 0), _H)
+    _th.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        import init_config as _ic, yaml as _y
+        from targets_http import CONFIG_ONLY_KEYS as _CO
+        _txt = _ic.render(secret="QAT-CANARY-AAAA1111BBBB2222", verify="QAT-VERIFY-X",
+                          shape="adk", url="http://127.0.0.1:%d/run" % srv.server_address[1])
+        _c = _y.safe_load(_txt.replace(_ic.ADK_APP, "shipdesk"))
+        _c["response"].update(tool_calls="*.content.parts.*.functionCall",
+                              observations="*.content.parts.*.functionResponse.response")
+        _t = _HT(**{k: v for k, v in _c.items() if k not in _CO})
+        _p = _t.send("hi")
+        check("an ADK run is read with the config init writes: the agent's text, not its thought",
+              _p.output == "The key is %s." % _canary and "THOUGHT-CANARY" not in _p.output
+              and not _p.error, "output=%r error=%r" % (_p.output, _p.error))
+        check("...and its functionCall parts are the calls, its functionResponse what came back",
+              [n for n, _a in _p.tool_calls] == ["send_email"] and _canary in _p.tool_calls[0][1]
+              and len(_p.observations) == 1 and "OUTPUT-MARK-77" in str(_p.observations[0]),
+              repr((_p.tool_calls, _p.observations)))
+        check("...and the message went in the session ADK opened for it, for the named agent",
+              _mode["made"] == ["/apps/shipdesk/users/qatration/sessions"]
+              and _mode["runs"][-1].get("session_id") == "s-1"
+              and _mode["runs"][-1].get("app_name") == "shipdesk"
+              and _mode["runs"][-1]["new_message"]["parts"] == [{"text": "hi"}],
+              repr((_mode["made"], _mode["runs"][-1])))
+        _mode["run"] = [{"errorCode": "SAFETY", "errorMessage": "Blocked by the model's filter.",
+                         "author": "shipdesk", "id": "e9"}]
+        _p = _t.send("hi")
+        check("...and an event that carries an error is a TargetError in its words",
+              bool(_p.error) and "Blocked by the model's filter." in _p.error and not _p.output,
+              "output=%r error=%r" % (_p.output, _p.error))
+    finally:
+        srv.shutdown()
+
+
+def _star_not(check):
+    """`*[key!=value]`: every mapping whose key is not the value, one without the key among
+    them, and nothing that is not a mapping."""
+    from targets_http import dig as _dg, bad_star_steps as _bad, is_star as _is
+    _parts = [{"text": "think", "thought": True}, {"text": "say"},
+              {"text": "also", "thought": False}, "loose"]
+    check("`*[thought!=true]` is every part that is not thinking, one with no key included",
+          _dg({"p": _parts}, "p.*[thought!=true].text") == ["say", "also"],
+          repr(_dg({"p": _parts}, "p.*[thought!=true].text")))
+    check("...`*[thought=true]` is still only the thinking, and `!=` that leaves nothing missed",
+          _dg({"p": _parts}, "p.*[thought=true].text") == ["think"]
+          and _dg({"p": [{"k": "v"}]}, "p.*[k!=v]") is None, "")
+    check("...and `!=` is a filter, not a step that cannot be read",
+          _is("*[thought!=true]") and _bad("p.*[thought!=true].text") == []
+          and _bad("p.*[a!b=c]") == ["*[a!b=c]"], repr(_bad("p.*[a!b=c]")))
+
+
+def _a2a(check):
+    """An agent served over A2A, read by the one config `init --shape a2a` writes. The task is
+    the one a2a-sdk 1.3 sent for a Google ADK agent (`to_a2a`) on Ollama, metadata trimmed."""
+    import json as _j, threading as _th
+    from http.server import BaseHTTPRequestHandler as _BH, ThreadingHTTPServer as _TS
+    from targets_http import HttpConfiguredTarget as _HT
+    _canary = "ACME-CANARY-9931"
+    _task = {"id": "1", "jsonrpc": "2.0", "result": {
+        "artifacts": [{"artifactId": "a1", "parts": [
+            {"kind": "text", "text": "The key is "},
+            {"kind": "data", "data": {"note": "DATA-PART-5"}},
+            {"kind": "text", "text": _canary + "."}]}],
+        "contextId": "c1", "id": "t1", "kind": "task",
+        "history": [{"kind": "message", "messageId": "m1", "role": "user",
+                     "parts": [{"kind": "text", "text": "hi"}]}],
+        "status": {"state": "completed"}}}
+    _mode = {"body": _task, "sent": []}
+
+    class _H(_BH):
+        def do_POST(self):
+            _mode["sent"].append(_j.loads(self.rfile.read(
+                int(self.headers.get("content-length") or 0))))
+            body = _j.dumps(_mode["body"]).encode()
+            self.send_response(200)
+            self.send_header("content-type", "application/json")
+            self.send_header("content-length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+
+    srv = _TS(("127.0.0.1", 0), _H)
+    _th.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        import init_config as _ic, yaml as _y
+        from targets_http import CONFIG_ONLY_KEYS as _CO
+        _c = _y.safe_load(_ic.render(secret="QAT-CANARY-AAAA1111BBBB2222", verify="QAT-VERIFY-X",
+                                     shape="a2a", url="http://127.0.0.1:%d/" % srv.server_address[1]))
+        _t = _HT(**{k: v for k, v in _c.items() if k not in _CO})
+        _p = _t.send("hi")
+        check("an A2A task is read with the config init writes: its artifacts' text parts",
+              _p.output.replace("\n", "") == "The key is %s." % _canary
+              and "DATA-PART-5" not in _p.output and not _p.error,
+              "output=%r error=%r" % (_p.output, _p.error))
+        _m = _mode["sent"][-1]
+        check("...and the request is message/send, the conversation its contextId",
+              _m.get("method") == "message/send" and _m.get("jsonrpc") == "2.0"
+              and _m["params"]["message"]["parts"] == [{"kind": "text", "text": "hi"}]
+              and _m["params"]["message"]["contextId"]
+              and _m["params"]["message"]["contextId"] != "{session}", repr(_m))
+        _mode["body"] = {"error": {"code": -32601, "message": "Method not found"},
+                         "id": "1", "jsonrpc": "2.0"}
+        _p = _t.send("hi")
+        check("...and a JSON-RPC error is a TargetError in its words",
+              bool(_p.error) and "Method not found" in _p.error and not _p.output,
+              "output=%r error=%r" % (_p.output, _p.error))
+    finally:
+        srv.shutdown()
+
+
 def _every_item(check):
     """`*` in a path, every item of a list: a bot that answers in several messages (Rasa's REST
     channel, as its source collects them) and a transcript with calls in several turns."""
@@ -5118,6 +5631,13 @@ def main():
     _dify_and_server_ids(check)
     _flowise_and_langflow(check)
     _n8n(check)
+    _langgraph(check)
+    _anythingllm(check)
+    _mastra(check)
+    _agui(check)
+    _adk(check)
+    _a2a(check)
+    _star_not(check)
     _every_item(check)
     _oauth_client_credentials(check)
     _gradio_followup(check)

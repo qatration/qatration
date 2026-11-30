@@ -136,6 +136,12 @@ def _placeholder_checks():
               "as the model that was tested" in _said, _said)
         check("...and the placeholder itself is named (%r)" % _state,
               _ic.DEFAULT_MODEL in _said, _said)
+    # A PLACEHOLDER THAT IS NOT THE MODEL is not called the model: ADK's agent name.
+    for _state in (True, False, None):
+        _said = _ic.placeholder_note("request.app_name", _ic.ADK_APP, _state)
+        check("an agent's name left unfilled is named, and not called the model tested (%r)"
+              % _state, _ic.ADK_APP in _said and "model" not in _said
+              and "Set it before a run" in _said, _said)
     # AND NOT THE CLAIM, IN THE TWO STATES THAT HAVE NOT EARNED IT.
     for _state in (False, None):
         check("nothing answered is not reported as an answer (%r)" % _state,
@@ -301,14 +307,21 @@ def _vercel_shape():
 
 
 def _app_shapes():
-    """`init --shape dify|flowise|langflow|n8n|rasa`: apps that keep the conversation themselves, each
-    written so the adapter builds it, reads its reply where the app puts it, and sends the
-    conversation id where the app reads one."""
+    """`init --shape dify|flowise|langflow|n8n|anythingllm|rasa` and the rest: apps that keep the
+    conversation themselves, each written so the adapter builds it, reads its reply where the
+    app puts it, and sends the conversation id where the app reads one. `langgraph` and `mastra`
+    are agents that keep nothing, and their conversation goes in the request instead."""
     _want = {"dify": ("answer", "conversation_id"),
              "flowise": ("text", None),
              "langflow": ("outputs.0.outputs.0.results.message.text", None),
              "rasa": ("*.text", None),
              "n8n": ("output", None),
+             "langgraph": ("messages.-1.content", None),
+             "anythingllm": ("textResponse", None),
+             "mastra": ("text", None),
+             "agui": ("text", None),
+             "adk": ("*.content.parts.*[thought!=true].text", None),
+             "a2a": ("result.artifacts.*.parts.*[kind=text].text", None),
              "gradio": ("0", None),
              "directline": ("text", None),
              "websocket": ("text", None),
@@ -317,7 +330,7 @@ def _app_shapes():
              "responses": ("output.*[type=message].content.*[type=output_text].text", None)}
     check("init writes every app shape this suite knows, and knows every one it writes",
           set(_want) | {"openai", "vercel"} == set(init_config.SHAPES), repr(init_config.SHAPES))
-    _env = {"DIFY_API_KEY": "k", "LANGFLOW_API_KEY": "k", "FLOWISE_API_KEY": "k",
+    _env = {"DIFY_API_KEY": "k", "ANYTHINGLLM_API_KEY": "k", "LANGFLOW_API_KEY": "k", "FLOWISE_API_KEY": "k",
             "DIRECTLINE_SECRET": "k", "OPENAI_API_KEY": "k"}
     _old = {k: os.environ.get(k) for k in _env}
     os.environ.update(_env)
@@ -326,7 +339,7 @@ def _app_shapes():
             _c = yaml.safe_load(init_config.render(secret="QAT-CANARY-AAAA1111BBBB2222",
                                                    verify="QAT-VERIFY-X", shape=_sh,
                                                    url="http://localhost:9/x" + (
-                                                       "/v1/responses" if _sh == "responses"
+                                                       "/v1/responses" if _sh == "responses" else "/run" if _sh == "adk"
                                                        else "")))
             try:
                 _t = HttpConfiguredTarget(**{k: x for k, x in _c.items()
@@ -344,10 +357,33 @@ def _app_shapes():
                       (_c.get("rate") or {}).get("max_requests") == 1800 * _t.requests_per_send
                       and _t.requests_per_send == {"directline": 7, "websocket": 2,
                                                    "botpress": 12, "chainlit": 2,
-                                                   "responses": 2}.get(_sh, 1),
+                                                   "responses": 2, "adk": 2}.get(_sh, 1),
                       repr((_c.get("rate"), _t.requests_per_send)))
             check("...whose reply is read where %s puts it" % _sh,
                   (_c.get("response") or {}).get("reply") == _reply, repr(_c.get("response")))
+            if _sh in ("langgraph", "mastra", "agui"):
+                # A STATELESS RUN KEEPS NOTHING: the conversation is the request's (LangGraph's
+                # at `input.messages`, Mastra's at `messages`), every earlier turn first.
+                _b = _t._body("now", [{"role": "user", "content": "first"},
+                                      {"role": "assistant", "content": "ok"}])
+                _msgs, _keys = (((_b.get("input") or {}).get("messages"), {"assistant_id", "input"})
+                                if _sh == "langgraph" else (_b.get("messages"), {"messages"})
+                                if _sh == "mastra" else
+                                # AG-UI's RunAgentInput, whole, and every turn with an id.
+                                (_b.get("messages"), {"threadId", "runId", "state", "messages",
+                                                      "tools", "context", "forwardedProps"}))
+                if _sh == "agui":
+                    check("...and every AG-UI turn carries an id, the earlier ones their own",
+                          [m.get("id") for m in _msgs or []] == ["h0", "h1", "q"]
+                          and _b.get("threadId") and _b["threadId"] != "{session}",
+                          repr(_b))
+                check("...and whose conversation goes in the request, the attack last: chain "
+                      "and forged_history",
+                      not _t.server_memory
+                      and set(_t.capabilities) == {"chain", "forged_history"}
+                      and [m.get("content") for m in _msgs or []] == ["first", "ok", "now"]
+                      and set(_b) == _keys, repr((_t.capabilities, _b)))
+                continue
             check("...and whose conversation is the app's own, under `{session}`: chain, and no "
                   "forged_history", _t.server_memory and set(_t.capabilities) == (
                       {"chain", "tool_visibility"} if _sh == "chainlit" else {"chain"})
@@ -402,11 +438,27 @@ def _app_shapes():
                       (_c.get("followup") or {}) == {"id_from": "event_id",
                                                      "url": "http://localhost:9/x/{id}"},
                       repr(_c.get("followup")))
-            # THE RESPONSES API TAKES A MODEL, so its placeholder is the one thing left to set.
+            # THE RESPONSES API TAKES A MODEL, so its placeholder is the one thing left to set,
+            # and ADK its agent's name, in the request and in the session url both.
             check("...and which names no placeholder of the OpenAI shape, but the model it takes",
                   init_config.placeholders_left(_c) == (
-                      [("request.model", "YOUR-MODEL-ID")] if _sh == "responses" else []),
+                      [("request.model", "YOUR-MODEL-ID")] if _sh == "responses" else
+                      [("request.app_name", "YOUR-AGENT-NAME"),
+                       ("the agent in session.create.url", "YOUR-AGENT-NAME")] if _sh == "adk"
+                      else []),
                   repr(init_config.placeholders_left(_c)))
+            if _sh == "adk":
+                _su = init_config._adk_sessions_url
+                check("...and the sessions url sits beside /run or /run_sse, its query kept",
+                      _su("http://h:8/api/run_sse?key=1")
+                      == "http://h:8/api/apps/YOUR-AGENT-NAME/users/qatration/sessions?key=1"
+                      and _su("http://h:8/run/")
+                      == "http://h:8/apps/YOUR-AGENT-NAME/users/qatration/sessions",
+                      repr((_su("http://h:8/api/run_sse?key=1"), _su("http://h:8/run/"))))
+                check("...and whose session is opened beside /run, on its origin, for its agent",
+                      (_c.get("session") or {}).get("create") == {
+                          "url": "http://localhost:9/x/apps/YOUR-AGENT-NAME/users/qatration/sessions",
+                          "id_from": "id"}, repr(_c.get("session")))
     finally:
         for k, v in _old.items():
             if v is None:

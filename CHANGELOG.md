@@ -8,6 +8,38 @@ What changed, in the project's own words, newest first.
 
 ## Unreleased
 
+**AG-UI, A2A and Google ADK.** Three more `init --shape` configs, each walked locally on
+Ollama.
+- `agui` speaks AG-UI, the protocol CopilotKit and other agent UIs use, which Pydantic AI,
+  Agno, CrewAI, Google ADK, LangGraph and Mastra serve by their own documentation. The new `agui_stream` fold reads its
+  events: the assistant's text, every call with its arguments joined across their pieces (a
+  chunk with no id continues the open one), what each tool gave back, and a `RUN_ERROR` in
+  its own words. Thinking events are not read as the answer. A run that never finished is
+  said to be cut short, and one that stopped for approval without a word says so. Walked against Pydantic AI.
+- `a2a` sends `message/send` over A2A (Agent2Agent) with a `contextId` per trial, and reads
+  the task's artifacts or the JSON-RPC error. A2A does not say what the agent called, so no tool
+  call path is offered. Walked against a Google ADK agent served with `to_a2a`.
+- `adk` opens a session on Google ADK's api server for every trial and sends to `/run`. Every
+  text part of the run is the reply except a model's thinking, `functionCall` parts are the
+  calls, and an event's `errorMessage` is the error. A path's filter can now say `!=`, so
+  `parts.*[thought!=true]` is every part that is not thinking, one with no `thought` key
+  among them. The agent's name is left as `YOUR-AGENT-NAME`, which `onboard`
+  and `run` report until it is set.
+- A placeholder that is not the model is no longer described as "the model that was tested".
+- Letta was not added: its server now runs only from Docker with Postgres.
+
+**LangGraph, Mastra and AnythingLLM.** Three more `init --shape` configs, each walked against
+the framework running locally on Ollama.
+- `langgraph` sends a stateless run to LangGraph Server (`/runs/wait`), reads the last message
+  of the state it returns, and keeps a failed graph's `__error__` as the error it is. The
+  conversation goes in `input.messages`, so `history.field` now takes a dotted path through
+  the request. A key of the request is still itself.
+- `mastra` sends the conversation to an agent's `generate` route and reads its `text`. Its
+  tool calls are the `payload` of each `tool-call` chunk, offered commented.
+- `anythingllm` sends a workspace chat through the developer API with `mode: chat`, and the
+  workspace keeps the conversation under the `sessionId`. Its retrieved chunks are offered as observations,
+  read from its source and not walked, because the walk had no documents.
+
 **n8n.** `init --shape n8n` writes the config for a workflow behind a Chat Trigger: the
 widget's own request (`action`, `sessionId`, `chatInput`), the reply at `output`, and the
 conversation kept by the workflow's memory node under the session id. Both response modes are
